@@ -2,6 +2,7 @@
 This is the primary file to run the AL-QASIDA evaluation.
 See README for example commands.
 """
+from tqdm import tqdm
 
 import numpy as np
 import pandas as pd 
@@ -13,6 +14,10 @@ from transformers import(
     AutoModelForSequenceClassification,
     pipeline 
 ) 
+from evaluate import load
+import torch
+import numpy as np
+import evaluate
 
 import fasttext
 from huggingface_hub import hf_hub_download
@@ -58,7 +63,7 @@ NSHOT2JSON = {
 TASK2NSHOT_SUFFIX = {
     "monolingual": "\nA: "
 }
-GENERATION_LIMIT = 128
+GENERATION_LIMIT = 32
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
 fT_model_path = hf_hub_download(
@@ -152,11 +157,8 @@ class BaseEvaluator():
             else:
                 raise NotImplementedError(f"Unknown load_model_type in config: {load_type}")
     
-        # Otherwise, fallback to hardcoded supported models
         if llm_type == "jais":
             return self.run_non_pipeline
-        # elif llm_type in ["silma", "acegpt", "llama", "llama-base", "llama_with_adapter"]:
-        #     return self.run_hf_pipeline
 
         elif llm_type in ["silma", "acegpt", "llama", "llama-base", "llama_with_adapter"]:
             return self.run_hf_pipeline_mbrs
@@ -337,62 +339,26 @@ class BaseEvaluator():
                     )
                 ]
             outs += outs_here
-        # clean_outs = [] 
-        # for out, prompt in zip(outs, prompts):
-        #     clean_out = out.strip() 
-        #     if clean_out.startswith(prompt): 
-        #         clean_out = clean_out[len(prompt):].strip() 
-        #     clean_outs.append(clean_out) 
         return outs
     
-         
-    def run_aldi_mbrs(self, candidate: str, pseudo_refs: list) -> float:
-        """
-        Compute MBRS expected utility of a candidate using ALDi and NADI.
-        
-        Args:
-            candidate (str): The candidate text to evaluate.
-            pseudo_refs (List[str]): List of other candidates (pseudo-references).
-    
-        Returns:
-            float: Expected ALDi utility score (prob * dialectness), averaged over pseudo_refs.
-        """
-    
-        # If no pseudo-references, fallback to candidate alone
-        if not pseudo_refs:
-            prob, _ = self.run_nadi(candidate, self.dialect)
-            dialectness = self.run_aldi(candidate)
-            return prob * dialectness
-    
-        # Compute score for candidate for each pseudo-ref (average for expected utility)
-        score_sum = 0.0
-        for _ in pseudo_refs:
-            prob, _ = self.run_nadi(candidate, self.dialect)
-            dialectness = self.run_aldi(candidate)
-            score = prob * dialectness
-            score_sum += score
-    
-        expected_score = score_sum / len(pseudo_refs)
-        return expected_score
     
 
-        
-        
+     
+    def run_aldi_mbrs(self, candidate: str) -> float:
+
+        prob, _ = self.run_nadi(candidate, self.dialect)
+        dialectness = self.run_aldi(candidate)
+        return prob * dialectness    
+    
     def run_hf_pipeline_mbrs(
         self,
         prompts,
         batch_size: int = 1,
-        num_candidates: int = 8,
-        temperature: float = 0.7,
-        top_p: float = 0.9,
+        num_candidates: int = 5,
+        temperature: float = 0.8,
+        top_p: float = 0.92,
     ):
-        """
-        Improved MBRS decoding with:
-        - stochastic candidate generation
-        - prompt-free utility evaluation
-        - length-normalized ALDi
-        - reduced consensus bias
-        """
+
     
         is_instruct = isinstance(prompts[0], list)
         outs = []
@@ -403,8 +369,11 @@ class BaseEvaluator():
     
         if tokenizer.pad_token is None:
             tokenizer.pad_token = tokenizer.eos_token
-    
-        for i in range(0, len(prompts), batch_size):
+        for i in tqdm(
+            range(0, len(prompts), batch_size),
+            desc="Generating prompts",
+            total=(len(prompts) + batch_size - 1) // batch_size
+        ):    
             batch_prompts = prompts[i : i + batch_size]
     
             if is_instruct:
@@ -421,11 +390,10 @@ class BaseEvaluator():
                 padding=True,
                 truncation=True,
             ).to(device)
-
+    
             if "token_type_ids" in inputs:
                 del inputs["token_type_ids"]
-            
-                
+    
             input_len = inputs["input_ids"].shape[1]
     
             with torch.no_grad():
@@ -440,6 +408,7 @@ class BaseEvaluator():
                 )
     
             outputs = outputs.view(len(batch_texts), num_candidates, -1)
+            torch.cuda.empty_cache()
     
             for prompt_outputs in outputs:
                 candidates = [
@@ -447,28 +416,19 @@ class BaseEvaluator():
                     for o in prompt_outputs
                 ]
     
-                mbr_scores = []
-                for i, ci in enumerate(candidates):
-                    # Use only a subset of pseudo-refs to reduce consensus bias
-                    pseudo_refs = [
-                        cj for j, cj in enumerate(candidates)
-                        if j != i
-                    ][: min(4, num_candidates - 1)]
+                # Compute ALDi for each candidate individually
+                aldi_scores = [
+                    self.run_aldi_mbrs(c)
+                    / max(len(c.split()), 1)  # length-normalized
+                    for c in candidates
+                ]
     
-                    raw_score = self.run_aldi_mbrs(ci, pseudo_refs)
-    
-                    # Length normalization (critical)
-                    norm_score = raw_score / max(len(ci.split()), 1)
-                    mbr_scores.append(norm_score)
-    
-                best_idx = int(np.argmax(mbr_scores))
+                best_idx = int(np.argmax(aldi_scores))
                 outs.append(candidates[best_idx])
+                torch.cuda.empty_cache()
     
         return outs
-
-
-
-
+    
 
         
     def mbr_select_chrf(self, candidates):
@@ -494,17 +454,11 @@ class BaseEvaluator():
         self,
         sources,
         batch_size: int = 1,
-        num_candidates: int = 8,
-        temperature: float = 0.7,
-        top_p: float = 0.9,
+        num_candidates: int = 50,
+        temperature: float = 0.8,
+        top_p: float = 0.92,
     ):
-        """
-        Proper MT MBR decoding with chrF:
-        - true stochastic n-best sampling
-        - per-prompt candidate pools
-        - length-normalized chrF
-        """
-    
+
         outs = []
     
         model = self.llm.model
@@ -524,13 +478,11 @@ class BaseEvaluator():
                 truncation=True,
             ).to(device)
         
-            # Only keep what the model expects
             model_inputs = {
                 "input_ids": inputs["input_ids"],
                 "attention_mask": inputs["attention_mask"]
             }
         
-            # Store input length per batch for slicing
             input_len = model_inputs["input_ids"].shape[1]
         
             with torch.no_grad():
@@ -544,10 +496,8 @@ class BaseEvaluator():
                     pad_token_id=tokenizer.eos_token_id,
                 )
         
-            # reshape: [batch, num_candidates, seq_len]
             outputs = outputs.view(len(batch_sources), num_candidates, -1)
         
-            # decode using the same input_len
             for prompt_outputs in outputs:
                 candidates = [
                     tokenizer.decode(o[input_len:], skip_special_tokens=True)
@@ -555,7 +505,6 @@ class BaseEvaluator():
                 ]
 
     
-                # MBR selection with length-normalized chrF
                 scores = []
                 for i, hyp in enumerate(candidates):
                     refs = candidates[:i] + candidates[i + 1:]
@@ -568,7 +517,6 @@ class BaseEvaluator():
                         for r in refs
                     ) / len(refs)
     
-                    # length normalization (critical)
                     norm_score = chrf_score / max(len(hyp.split()), 1)
                     scores.append(norm_score)
     
@@ -576,7 +524,83 @@ class BaseEvaluator():
                 outs.append(candidates[best_idx])
     
         return outs
+
+    def run_hf_pipeline_mbrs_hybrid(
+        self,
+        sources,
+        batch_size: int = 1,
+        num_candidates: int = 25,
+        temperature: float = 0.8,
+        top_p: float = 0.92,
+        alpha: float = 0.9,  
+    ):
+
+        outs = []
     
+        model = self.llm.model
+        tokenizer = self.llm.tokenizer
+        device = model.device
+    
+        if tokenizer.pad_token is None:
+            tokenizer.pad_token = tokenizer.eos_token
+    
+        for i in range(0, len(sources), batch_size):
+            batch_sources = sources[i : i + batch_size]
+    
+            inputs = tokenizer(
+                batch_sources,
+                return_tensors="pt",
+                padding=True,
+                truncation=True,
+            ).to(device)
+    
+            model_inputs = {
+                "input_ids": inputs["input_ids"],
+                "attention_mask": inputs["attention_mask"]
+            }
+    
+            input_len = model_inputs["input_ids"].shape[1]
+    
+            with torch.no_grad():
+                outputs = model.generate(
+                    **model_inputs,
+                    max_new_tokens=GENERATION_LIMIT,
+                    do_sample=True,
+                    temperature=temperature,
+                    top_p=top_p,
+                    num_return_sequences=num_candidates,
+                    pad_token_id=tokenizer.eos_token_id,
+                )
+    
+            outputs = outputs.view(len(batch_sources), num_candidates, -1)
+    
+            for prompt_outputs in outputs:
+                candidates = [
+                    tokenizer.decode(o[input_len:], skip_special_tokens=True)
+                    for o in prompt_outputs
+                ]
+    
+                combined_scores = []
+                for i, ci in enumerate(candidates):
+                    pseudo_refs = [cj for j, cj in enumerate(candidates) if j != i][: min(4, num_candidates - 1)]
+                    aldi_score = self.run_aldi_mbrs(ci, pseudo_refs)
+                    norm_aldi_score = aldi_score / max(len(ci.split()), 1)
+    
+                    refs = [cj for j, cj in enumerate(candidates) if j != i]
+                    if refs:
+                        chrf_score = sum(self.chrf.sentence_score(ci, [r]).score for r in refs) / len(refs)
+                        norm_chrf_score = chrf_score / max(len(ci.split()), 1)
+                    else:
+                        norm_chrf_score = 0.0
+    
+                    combined_score = alpha * norm_aldi_score + (1 - alpha) * norm_chrf_score
+                    combined_scores.append(combined_score)
+    
+                best_idx = int(np.argmax(combined_scores))
+                outs.append(candidates[best_idx])
+    
+        return outs
+        
                 
     def adi2_eval(self, prompts):
         all_scores = {
